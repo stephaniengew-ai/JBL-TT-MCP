@@ -1,0 +1,180 @@
+#!/usr/bin/env node
+// JBL TikTok Shop MCP server — zero dependencies (Node 18+). Rebuilt 2026-11-23.
+// Speaks MCP over stdio (newline-delimited JSON-RPC 2.0).
+import { createHmac } from "node:crypto";
+import { readFileSync, writeFileSync, existsSync } from "node:fs";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
+import { createInterface } from "node:readline";
+
+const DIR = dirname(fileURLToPath(import.meta.url));
+const CONFIG_FILE = join(DIR, "config.json");
+const TOKEN_FILE = join(DIR, "tokens.json");
+const API_BASE = "https://open-api.tiktokglobalshop.com";
+const AUTH_BASE = "https://auth.tiktok-shops.com";
+
+function log(...a) { process.stderr.write("[jbl-tiktok-mcp] " + a.join(" ") + "\n"); }
+function loadCfg() {
+  if (!existsSync(CONFIG_FILE)) return {};
+  try { return JSON.parse(readFileSync(CONFIG_FILE, "utf8")); } catch (e) { log("config.json unreadable: " + e.message); return {}; }
+}
+let APP_KEY = "", APP_SECRET = "", SERVICE_ID = "";
+function reloadConfig() { const c = loadCfg(), e = process.env; APP_KEY = c.TIKTOK_APP_KEY || e.TIKTOK_APP_KEY || ""; APP_SECRET = c.TIKTOK_APP_SECRET || e.TIKTOK_APP_SECRET || ""; SERVICE_ID = c.TIKTOK_SERVICE_ID || e.TIKTOK_SERVICE_ID || ""; }
+reloadConfig();
+
+function readTokens() { if (!existsSync(TOKEN_FILE)) { const r = process.env.TIKTOK_REFRESH_TOKEN; return r ? { refresh_token: r, access_token: "pending", access_token_expire_in: 0 } : null; } try { return JSON.parse(readFileSync(TOKEN_FILE, "utf8")); } catch { return null; } }
+function saveTokens(t) { writeFileSync(TOKEN_FILE, JSON.stringify(t, null, 2)); }
+
+async function tokenRequest(params) {
+  const qs = new URLSearchParams({ app_key: APP_KEY, app_secret: APP_SECRET, ...params });
+  const ep = params.grant_type === "refresh_token" ? "refresh" : "get";
+  const res = await fetch(`${AUTH_BASE}/api/v2/token/${ep}?${qs}`);
+  const raw = await res.text();
+  let json; try { json = JSON.parse(raw); } catch { throw new Error(`Token endpoint HTTP ${res.status}: ${raw.slice(0, 300)}`); }
+  if (json.code !== 0) throw new Error(`Token error ${json.code}: ${json.message}`);
+  const d = json.data, prev = readTokens() || {};
+  const t = { ...prev, access_token: d.access_token, access_token_expire_in: d.access_token_expire_in, refresh_token: d.refresh_token,
+    refresh_token_expire_in: d.refresh_token_expire_in, seller_name: d.seller_name ?? prev.seller_name,
+    seller_base_region: d.seller_base_region ?? prev.seller_base_region, updated_at: new Date().toISOString() };
+  saveTokens(t); return t;
+}
+async function getAccessToken() {
+  let t = readTokens();
+  if (!t?.access_token) throw new Error("Not authorized yet. Run complete_authorization with the code from the authorization link first.");
+  const now = Math.floor(Date.now() / 1000);
+  if (t.access_token_expire_in && t.access_token_expire_in - now < 3600) { log("refreshing access token"); t = await tokenRequest({ refresh_token: t.refresh_token, grant_type: "refresh_token" }); }
+  return t.access_token;
+}
+function sign(path, query, bodyStr) {
+  const keys = Object.keys(query).filter(k => k !== "sign" && k !== "access_token").sort();
+  let s = path; for (const k of keys) s += k + query[k];
+  if (bodyStr) s += bodyStr;
+  s = APP_SECRET + s + APP_SECRET;
+  return createHmac("sha256", APP_SECRET).update(s).digest("hex");
+}
+async function api(method, path, { query = {}, body, needShop = true } = {}) {
+  if (!APP_KEY || !APP_SECRET) throw new Error("TIKTOK_APP_KEY / TIKTOK_APP_SECRET missing in config.json");
+  const token = await getAccessToken();
+  const q = { app_key: APP_KEY, timestamp: String(Math.floor(Date.now() / 1000)) };
+  for (const [k, v] of Object.entries(query)) if (v !== undefined && v !== null && v !== "") q[k] = typeof v === "object" ? JSON.stringify(v) : String(v);
+  if (needShop && !q.shop_cipher) q.shop_cipher = await getShopCipher();
+  const bodyStr = body !== undefined && method !== "GET" ? JSON.stringify(body) : "";
+  q.sign = sign(path, q, bodyStr);
+  const res = await fetch(`${API_BASE}${path}?${new URLSearchParams(q)}`, { method, headers: { "content-type": "application/json", "x-tts-access-token": token }, body: bodyStr || undefined });
+  const text = await res.text();
+  let json; try { json = JSON.parse(text); } catch { throw new Error(`HTTP ${res.status}: ${text.slice(0, 500)}`); }
+  if (json.code !== 0) throw new Error(`TikTok API error ${json.code}: ${json.message} (request_id ${json.request_id})`);
+  return json.data;
+}
+async function getShops() {
+  const data = await api("GET", "/authorization/202309/shops", { needShop: false });
+  const shops = data?.shops || []; const t = readTokens() || {};
+  t.shops = shops; if (shops[0]) t.shop_cipher = shops[0].cipher; saveTokens(t); return shops;
+}
+async function getShopCipher() {
+  const t = readTokens(); if (t?.shop_cipher) return t.shop_cipher;
+  const shops = await getShops(); if (!shops.length) throw new Error("No authorized shops found for this token."); return shops[0].cipher;
+}
+function toUnix(dateStr, endOfDay = false) {
+  if (/^\d+$/.test(String(dateStr))) return Number(dateStr);
+  const d = new Date(`${dateStr}T${endOfDay ? "23:59:59" : "00:00:00"}+08:00`);
+  if (isNaN(d)) throw new Error(`Bad date: ${dateStr} (use YYYY-MM-DD)`);
+  return Math.floor(d.getTime() / 1000) + (endOfDay ? 1 : 0);
+}
+async function paginate(fetchPage, maxPages) {
+  const all = []; let token; let pages = 0; let total;
+  do { const d = await fetchPage(token); total = d?.total_count ?? total; all.push(...(d?.orders || d?.products || d?.statements || [])); token = d?.next_page_token; pages++; } while (token && pages < maxPages);
+  return { items: all, total_count: total, truncated: !!token };
+}
+const searchOrders = (s, e, maxPages, extra = {}) => paginate(pt => api("POST", "/order/202309/orders/search", {
+  query: { page_size: 100, page_token: pt, sort_field: "create_time", sort_order: "ASC" }, body: { create_time_ge: s, create_time_lt: e, ...extra } }), maxPages);
+
+const TOOLS = [
+  { name: "get_authorization_link", description: "Get the TikTok Shop seller authorization link. The shop owner opens it, logs in with the main seller account and approves; the browser lands on oauth.pstmn.io with ?code=... — pass that URL to complete_authorization.",
+    inputSchema: { type: "object", properties: {} },
+    run: async () => SERVICE_ID ? `https://services.tiktokshop.com/open/authorize?service_id=${SERVICE_ID}\n\n(If this link errors, use Partner Center > App & Service > JBL Tiktok MCP S > Authorization > Seller > Copy authorization link.)` : "TIKTOK_SERVICE_ID missing in config.json." },
+  { name: "complete_authorization", description: "Exchange the auth code (from the oauth.pstmn.io redirect URL) for tokens, save them, and list the authorized shops.",
+    inputSchema: { type: "object", properties: { code: { type: "string", description: "The code= value or the whole redirect URL" } }, required: ["code"] },
+    run: async ({ code }) => { let c = String(code).trim(); const m = c.match(/[?&]code=([^&#]+)/); if (m) c = decodeURIComponent(m[1]);
+      const t = await tokenRequest({ auth_code: c, grant_type: "authorized_code" }); const shops = await getShops();
+      return { status: "authorized", seller_name: t.seller_name, region: t.seller_base_region, shops: shops.map(s => ({ name: s.name, id: s.id, region: s.region, code: s.code })) }; } },
+  { name: "check_authorization_status", description: "Check whether the MCP has a valid TikTok Shop token and which shop it is linked to.",
+    inputSchema: { type: "object", properties: {} },
+    run: async () => { const t = readTokens();
+      if (!t?.access_token) return { authorized: false, app_key_set: !!APP_KEY, app_secret_set: !!APP_SECRET, next: "Run get_authorization_link, have the shop owner approve, then complete_authorization." };
+      const now = Math.floor(Date.now() / 1000);
+      return { authorized: true, seller_name: t.seller_name, shops: (t.shops || []).map(s => s.name), access_token_expires: new Date(t.access_token_expire_in * 1000).toISOString(),
+        refresh_token_expires: new Date(t.refresh_token_expire_in * 1000).toISOString(), refresh_token_days_left: Math.floor((t.refresh_token_expire_in - now) / 86400) }; } },
+  { name: "get_shops", description: "List the TikTok Shop shops authorized for this app.", inputSchema: { type: "object", properties: {} },
+    run: async () => (await getShops()).map(s => ({ name: s.name, id: s.id, region: s.region, seller_type: s.seller_type, code: s.code })) },
+  { name: "get_orders", description: "Search orders created in a date range (Malaysia time). Returns order list with status, amounts and line items. Auto-paginates.",
+    inputSchema: { type: "object", properties: { start_date: { type: "string", description: "YYYY-MM-DD (inclusive)" }, end_date: { type: "string", description: "YYYY-MM-DD (inclusive)" },
+      order_status: { type: "string", description: "Optional: UNPAID, ON_HOLD, AWAITING_SHIPMENT, PARTIALLY_SHIPPING, AWAITING_COLLECTION, IN_TRANSIT, DELIVERED, COMPLETED, CANCELLED" },
+      max_pages: { type: "number", description: "Max pages of 100 orders (default 20)" }, summary_only: { type: "boolean", description: "If true, return totals only" } }, required: ["start_date", "end_date"] },
+    run: async ({ start_date, end_date, order_status, max_pages = 20, summary_only = false }) => {
+      const r = await searchOrders(toUnix(start_date), toUnix(end_date, true), max_pages, order_status ? { order_status } : {});
+      if (summary_only) { const byStatus = {}; let gmv = 0;
+        for (const o of r.items) { const amt = Number(o.payment?.total_amount || 0); byStatus[o.status] = byStatus[o.status] || { orders: 0, amount: 0 }; byStatus[o.status].orders++; byStatus[o.status].amount += amt; if (o.status !== "CANCELLED" && o.status !== "UNPAID") gmv += amt; }
+        return { range: `${start_date} to ${end_date}`, orders_fetched: r.items.length, total_count: r.total_count, truncated: r.truncated, gmv_excl_cancelled_unpaid: Math.round(gmv * 100) / 100, currency: r.items[0]?.payment?.currency, by_status: byStatus }; }
+      return { total_count: r.total_count, fetched: r.items.length, truncated: r.truncated, orders: r.items }; } },
+  { name: "get_sales_summary", description: "Seller-Center-style metrics (Malaysia time) on several counting bases: created_all, created_excl_unpaid_cancel, paid_time. Each returns orders, items sold and GMV definitions.",
+    inputSchema: { type: "object", properties: { start_date: { type: "string" }, end_date: { type: "string" } }, required: ["start_date", "end_date"] },
+    run: async ({ start_date, end_date }) => {
+      const ps = toUnix(start_date), pe = toUnix(end_date, true);
+      const r = await searchOrders(ps - 10 * 86400, pe, 300); const n = v => Number(v || 0);
+      const mk = () => ({ orders: 0, items_sold: 0, gmv_price_minus_seller_disc: 0, gmv_original_price: 0, gmv_subtotal: 0, gmv_subtotal_plus_platform_disc: 0, buyer_total_amount: 0, cancelled_orders: 0, cod_orders: 0 });
+      const B = { created_all: mk(), created_excl_unpaid_cancel: mk(), paid_time: mk() };
+      const add = (t, o) => { const p = o.payment || {}; t.orders++; for (const li of o.line_items || []) t.items_sold += n(li.quantity) || 1;
+        const opp = n(p.original_total_product_price), sd = n(p.seller_discount), pd = n(p.platform_discount), st = n(p.sub_total);
+        t.gmv_price_minus_seller_disc += opp - sd; t.gmv_original_price += opp; t.gmv_subtotal += st; t.gmv_subtotal_plus_platform_disc += st + pd; t.buyer_total_amount += n(p.total_amount);
+        if (o.status === "CANCELLED") t.cancelled_orders++; if (o.is_cod) t.cod_orders++; };
+      for (const o of r.items) { const ct = Number(o.create_time), paid = Number(o.paid_time || 0); const inCreate = ct >= ps && ct < pe;
+        if (inCreate) { add(B.created_all, o); const unpaidCancel = !paid && !o.is_cod && (o.status === "CANCELLED" || o.status === "UNPAID"); if (!unpaidCancel) add(B.created_excl_unpaid_cancel, o); }
+        if (paid ? (paid >= ps && paid < pe) : (o.is_cod && inCreate)) add(B.paid_time, o); }
+      for (const t of Object.values(B)) for (const k of Object.keys(t)) t[k] = Math.round(t[k] * 100) / 100;
+      return { range: `${start_date} to ${end_date}`, currency: r.items[0]?.payment?.currency, orders_scanned: r.items.length, truncated: r.truncated, ...B }; } },
+  { name: "get_top_products", description: "Best-selling products by item price (Malaysia time), excluding cancelled/unpaid. For Seller-Center GMV use call_api /analytics/202509/shop_products/performance.",
+    inputSchema: { type: "object", properties: { start_date: { type: "string" }, end_date: { type: "string" }, top_n: { type: "number" }, rank_by: { type: "string", enum: ["units", "revenue"] }, group_by: { type: "string", enum: ["product", "sku"] } }, required: ["start_date", "end_date"] },
+    run: async ({ start_date, end_date, top_n = 10, rank_by = "units", group_by = "product" }) => {
+      const r = await searchOrders(toUnix(start_date), toUnix(end_date, true), 200); const agg = {};
+      for (const o of r.items) { const oc = o.status === "CANCELLED" || o.status === "UNPAID";
+        for (const li of o.line_items || []) { if (li.is_gift) continue; const key = group_by === "sku" ? (li.sku_id || li.seller_sku) : li.product_id;
+          const a = agg[key] = agg[key] || { product_name: li.product_name, sku_name: group_by === "sku" ? li.sku_name : undefined, units: 0, revenue: 0, cancelled_units: 0 };
+          if (oc || li.display_status === "CANCELLED") { a.cancelled_units++; continue; } a.units += Number(li.quantity || 1); a.revenue += Number(li.sale_price || 0); } }
+      const rows = Object.values(agg).map(a => ({ ...a, revenue: Math.round(a.revenue * 100) / 100 })); rows.sort((x, y) => rank_by === "revenue" ? y.revenue - x.revenue : y.units - x.units);
+      return { range: `${start_date} to ${end_date}`, orders_scanned: r.items.length, truncated: r.truncated, top: rows.slice(0, top_n).map((x, i) => ({ rank: i + 1, ...x })) }; } },
+  { name: "get_order_detail", description: "Get full details for up to 50 order IDs.", inputSchema: { type: "object", properties: { order_ids: { type: "array", items: { type: "string" } } }, required: ["order_ids"] },
+    run: async ({ order_ids }) => api("GET", "/order/202309/orders", { query: { ids: order_ids.slice(0, 50).join(",") } }) },
+  { name: "get_products", description: "List products in the shop (title, status, SKUs, prices, stock). Auto-paginates.",
+    inputSchema: { type: "object", properties: { status: { type: "string" }, max_pages: { type: "number" } } },
+    run: async ({ status, max_pages = 5 }) => { const body = status && status !== "ALL" ? { status } : {};
+      const r = await paginate(pt => api("POST", "/product/202309/products/search", { query: { page_size: 100, page_token: pt }, body }), max_pages);
+      return { total_count: r.total_count, fetched: r.items.length, truncated: r.truncated, products: r.items }; } },
+  { name: "get_statements", description: "Get finance settlement statements in a date range (Malaysia time).",
+    inputSchema: { type: "object", properties: { start_date: { type: "string" }, end_date: { type: "string" }, max_pages: { type: "number" } }, required: ["start_date", "end_date"] },
+    run: async ({ start_date, end_date, max_pages = 10 }) => { const r = await paginate(pt => api("GET", "/finance/202309/statements", {
+      query: { statement_time_ge: toUnix(start_date), statement_time_lt: toUnix(end_date, true), page_size: 100, page_token: pt, sort_field: "statement_time", sort_order: "ASC" } }), max_pages);
+      return { fetched: r.items.length, truncated: r.truncated, statements: r.items }; } },
+  { name: "call_api", description: "Advanced: call any TikTok Shop Open API endpoint (signing, token and shop_cipher handled). Example: GET /analytics/202509/shop/performance.",
+    inputSchema: { type: "object", properties: { method: { type: "string", enum: ["GET", "POST", "PUT", "DELETE"] }, path: { type: "string" }, query: { type: "object" }, body: { type: "object" } }, required: ["method", "path"] },
+    run: async ({ method, path, query = {}, body }) => api(method, path, { query, body }) },
+];
+
+function send(msg) { process.stdout.write(JSON.stringify(msg) + "\n"); }
+async function handle(msg) {
+  const { id, method, params } = msg; if (id === undefined || id === null) return; reloadConfig();
+  try {
+    if (method === "initialize") return send({ jsonrpc: "2.0", id, result: { protocolVersion: params?.protocolVersion || "2025-06-18", capabilities: { tools: {} }, serverInfo: { name: "jbl-tiktok", version: "1.2.0" } } });
+    if (method === "ping") return send({ jsonrpc: "2.0", id, result: {} });
+    if (method === "tools/list") return send({ jsonrpc: "2.0", id, result: { tools: TOOLS.map(({ name, description, inputSchema }) => ({ name, description, inputSchema })) } });
+    if (method === "tools/call") { const tool = TOOLS.find(t => t.name === params?.name);
+      if (!tool) return send({ jsonrpc: "2.0", id, error: { code: -32602, message: `Unknown tool ${params?.name}` } });
+      try { const out = await tool.run(params.arguments || {}); return send({ jsonrpc: "2.0", id, result: { content: [{ type: "text", text: typeof out === "string" ? out : JSON.stringify(out, null, 2) }] } }); }
+      catch (e) { return send({ jsonrpc: "2.0", id, result: { content: [{ type: "text", text: `Error: ${e.message}` }], isError: true } }); } }
+    if (method === "resources/list") return send({ jsonrpc: "2.0", id, result: { resources: [] } });
+    if (method === "prompts/list") return send({ jsonrpc: "2.0", id, result: { prompts: [] } });
+    send({ jsonrpc: "2.0", id, error: { code: -32601, message: `Method not found: ${method}` } });
+  } catch (e) { send({ jsonrpc: "2.0", id, error: { code: -32603, message: e.message } }); }
+}
+createInterface({ input: process.stdin }).on("line", line => { if (!line.trim()) return; let msg; try { msg = JSON.parse(line); } catch { return log("bad json"); } if (Array.isArray(msg)) msg.forEach(handle); else handle(msg); });
+log(`started (app_key ${APP_KEY ? "set" : "MISSING"}, dir ${DIR})`);
