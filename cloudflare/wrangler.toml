@@ -5,7 +5,7 @@ compatibility_date = "2025-09-01"
 # KV holds the TikTok access/refresh tokens (they renew automatically).
 [[kv_namespaces]]
 binding = "TOKENS"
-id = "REPLACE_WITH_KV_ID"
+id = "5f8a7a71645c4e4abe9e3091d24d149f"
 
 # Secrets (set with `wrangler secret put`, never committed):
 #   TIKTOK_APP_KEY, TIKTOK_APP_SECRET, TIKTOK_SERVICE_ID, MCP_PATH_KEY
