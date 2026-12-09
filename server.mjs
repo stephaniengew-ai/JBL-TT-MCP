@@ -160,6 +160,7 @@ const TOOLS = [
       keyword: { type: "string", description: "Optional: only products whose name contains this" }, top_n: { type: "number", description: "Max products (default 20, cap 35)" } }, required: ["start_date", "end_date"] },
     run: async ({ start_date, end_date, keyword, top_n = 20 }) => {
       const endExcl = new Date(new Date(`${end_date}T00:00:00Z`).getTime() + 86400000).toISOString().slice(0, 10);
+      const earliest = new Date(Date.now() + 8 * 3600000 - 180 * 86400000).toISOString().slice(0, 10); const note = start_date < earliest ? `TikTok keeps only ~180 days of page-view data; start moved from ${start_date} to ${earliest}` : undefined; if (note) start_date = earliest;
       const range = { start_date_ge: start_date, end_date_lt: endExcl, currency: "LOCAL" };
       const names = {}; let pt;
       do { const d = await api("POST", "/product/202309/products/search", { query: { page_size: 100, page_token: pt }, body: {} });
@@ -179,7 +180,7 @@ const TOOLS = [
         rows.push({ product: names[id], page_views: pv, unique_page_views: uv, impressions: imp, page_views_by_source: by, items_sold: sold, gmv: Number(iv.sales?.gmv?.amount || 0), conversion_pct: uv ? Math.round(sold / uv * 10000) / 100 : 0 });
       }
       rows.sort((a, b) => b.page_views - a.page_views);
-      return { range: `${start_date} to ${end_date}`, latest_data_date: "Seller Center analytics lag about 1 day", matched_products: ids.length, shown: rows.length, products: rows };
+      return { range: `${start_date} to ${end_date}`, note, latest_data_date: "Seller Center analytics lag about 1 day", matched_products: ids.length, shown: rows.length, products: rows };
     } },
   { name: "call_api", description: "Advanced: call any TikTok Shop Open API endpoint (signing, token and shop_cipher handled). Example: GET /analytics/202509/shop/performance.",
     inputSchema: { type: "object", properties: { method: { type: "string", enum: ["GET", "POST", "PUT", "DELETE"] }, path: { type: "string" }, query: { type: "object" }, body: { type: "object" } }, required: ["method", "path"] },
