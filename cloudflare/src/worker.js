@@ -145,6 +145,32 @@ const TOOLS = [
     run: async ({ start_date, end_date, max_pages = 10 }) => { const r = await paginate(pt => api("GET", "/finance/202309/statements", {
       query: { statement_time_ge: toUnix(start_date), statement_time_lt: toUnix(end_date, true), page_size: 100, page_token: pt, sort_field: "statement_time", sort_order: "ASC" } }), max_pages);
       return { fetched: r.items.length, truncated: r.truncated, statements: r.items }; } },
+  { name: "get_product_page_views", description: "JBL TikTok Shop product page views for any date range (Malaysia time, from Seller Center analytics): page views, unique views, impressions, items sold, GMV and conversion per product, split by video / product card / live. Optional keyword filters by product name (e.g. 'Tour Pro', 'Bar'). Fetches up to 35 products per call, highest GMV first.",
+    inputSchema: { type: "object", properties: { start_date: { type: "string", description: "YYYY-MM-DD (inclusive)" }, end_date: { type: "string", description: "YYYY-MM-DD (inclusive)" },
+      keyword: { type: "string", description: "Optional: only products whose name contains this" }, top_n: { type: "number", description: "Max products (default 20, cap 35)" } }, required: ["start_date", "end_date"] },
+    run: async ({ start_date, end_date, keyword, top_n = 20 }) => {
+      const endExcl = new Date(new Date(`${end_date}T00:00:00Z`).getTime() + 86400000).toISOString().slice(0, 10);
+      const range = { start_date_ge: start_date, end_date_lt: endExcl, currency: "LOCAL" };
+      const names = {}; let pt;
+      do { const d = await api("POST", "/product/202309/products/search", { query: { page_size: 100, page_token: pt }, body: {} });
+        for (const p of d?.products || []) names[p.id] = p.title.split("|")[0].trim(); pt = d?.next_page_token; } while (pt);
+      let ids = Object.keys(names);
+      if (keyword) ids = ids.filter(id => names[id].toLowerCase().includes(String(keyword).toLowerCase()));
+      const gmvRank = {}; pt = undefined; let pages = 0;
+      do { const d = await api("GET", "/analytics/202509/shop_products/performance", { query: { ...range, page_size: 100, page_token: pt } });
+        for (const p of d?.products || []) gmvRank[p.id] = Number(p.overall_performance?.gmv?.amount || 0); pt = d?.next_page_token; pages++; } while (pt && pages < 4);
+      ids.sort((a, b) => (gmvRank[b] || 0) - (gmvRank[a] || 0));
+      const pick = ids.slice(0, Math.min(Number(top_n) || 20, 35)); const rows = [];
+      for (const id of pick) {
+        const d = await api("GET", `/analytics/202509/shop_products/${id}/performance`, { query: { ...range, granularity: "ALL" } });
+        const iv = d?.performance?.intervals?.[0] || {}; const by = {}; let pv = 0, uv = 0, imp = 0;
+        for (const b of iv.traffic?.breakdowns || []) { const t = b.traffic || {}; pv += t.page_views || 0; uv += t.avg_unique_page_views || 0; imp += t.impressions || 0; by[b.content_type.toLowerCase()] = t.page_views || 0; }
+        const sold = iv.sales?.items_sold || 0;
+        rows.push({ product: names[id], page_views: pv, unique_page_views: uv, impressions: imp, page_views_by_source: by, items_sold: sold, gmv: Number(iv.sales?.gmv?.amount || 0), conversion_pct: uv ? Math.round(sold / uv * 10000) / 100 : 0 });
+      }
+      rows.sort((a, b) => b.page_views - a.page_views);
+      return { range: `${start_date} to ${end_date}`, latest_data_date: "Seller Center analytics lag about 1 day", matched_products: ids.length, shown: rows.length, products: rows };
+    } },
   { name: "call_api_readonly", description: "Read-only call to any TikTok Shop Open API endpoint: GET, or POST to a .../search endpoint. Example: GET /analytics/202509/shop/performance.",
     inputSchema: { type: "object", properties: { method: { type: "string", enum: ["GET", "POST"] }, path: { type: "string" }, query: { type: "object" }, body: { type: "object" } }, required: ["method", "path"] },
     run: async ({ method, path, query = {}, body }) => {
