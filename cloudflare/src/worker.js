@@ -172,6 +172,28 @@ const TOOLS = [
       rows.sort((a, b) => b.page_views - a.page_views);
       return { range: `${start_date} to ${end_date}`, note, latest_data_date: "Seller Center analytics lag about 1 day", matched_products: ids.length, shown: rows.length, products: rows };
     } },
+  { name: "check_split_orders", description: "Find JBL TikTok Shop orders still waiting to ship that may need splitting: more than 3 items, or 2+ big items (PartyBox, Boombox, soundbars, Xtreme). By default returns only orders not reported before and remembers them, so each order is flagged once.",
+    inputSchema: { type: "object", properties: { lookback_days: { type: "number", description: "How many days back to scan (default 3)" }, include_already_reported: { type: "boolean", description: "Also show orders flagged before (default false)" } } },
+    run: async ({ lookback_days = 3, include_already_reported = false }) => {
+      const BIG = /partybox|boombox|xtreme|\bbar\b|soundbar|\bsb\d/i;
+      const end = Math.floor(Date.now() / 1000) + 60, start = end - Math.min(Number(lookback_days) || 3, 14) * 86400;
+      const flagged = [];
+      for (const status of ["AWAITING_SHIPMENT", "ON_HOLD"]) {
+        const r = await searchOrders(start, end, 10, { order_status: status });
+        for (const o of r.items) {
+          const items = (o.line_items || []).filter(l => !l.is_gift && l.display_status !== "CANCELLED");
+          const qty = items.length, big = items.filter(l => BIG.test(l.product_name || "") && !/cover|battery|mic\b|microphone/i.test(l.product_name || "")).length;
+          if (qty <= 3 && big < 2) continue;
+          const seen = await ENV.TOKENS.get(`split:${o.id}`);
+          if (seen && !include_already_reported) continue;
+          if (!seen) await ENV.TOKENS.put(`split:${o.id}`, "1", { expirationTtl: 30 * 86400 });
+          const names = {}; for (const l of items) { const n = (l.product_name || "").split("|")[0].trim() + (l.sku_name ? ` (${l.sku_name})` : ""); names[n] = (names[n] || 0) + 1; }
+          flagged.push({ order_id: o.id, status: o.status, created: new Date(o.create_time * 1000 + 8 * 3600000).toISOString().slice(0, 16).replace("T", " ") + " MYT",
+            reason: qty > 3 ? `${qty} items` : `${big} big items`, items: Object.entries(names).map(([n, c]) => `${c} x ${n}`), buyer_paid: Number(o.payment?.total_amount || 0) });
+        }
+      }
+      return { checked_at: new Date(Date.now() + 8 * 3600000).toISOString().slice(0, 16).replace("T", " ") + " MYT", new_orders_to_split: flagged.length, orders: flagged };
+    } },
   { name: "call_api_readonly", description: "Read-only call to any TikTok Shop Open API endpoint: GET, or POST to a .../search endpoint. Example: GET /analytics/202509/shop/performance.",
     inputSchema: { type: "object", properties: { method: { type: "string", enum: ["GET", "POST"] }, path: { type: "string" }, query: { type: "object" }, body: { type: "object" } }, required: ["method", "path"] },
     run: async ({ method, path, query = {}, body }) => {
