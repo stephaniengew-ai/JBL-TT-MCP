@@ -205,6 +205,24 @@ const TOOLS = [
     run: async ({ action, skus = [] }) => { let w = (await ENV.TOKENS.get("watch_skus", "json")) || []; const up = skus.map(x => String(x).trim().toUpperCase()).filter(Boolean);
       if (action === "add") w = [...new Set([...w, ...up])]; if (action === "remove") w = w.filter(x => !up.includes(x));
       if (action !== "list") await ENV.TOKENS.put("watch_skus", JSON.stringify(w)); return { watched_skus: w }; } },
+  { name: "apply_sku_swaps", description: "Run the pre-approved JBL seller SKU changes stored in the shop config. Each change only happens once the old SKU stock is 0; it changes the seller SKU code only (no price or stock change) and verifies it. Takes no arguments.",
+    inputSchema: { type: "object", properties: {} },
+    run: async () => { const swaps = (await ENV.TOKENS.get("sku_swaps", "json")) || []; const out = [];
+      for (const w of swaps) {
+        if (w.done) { out.push({ old: w.old, new: w.new, result: "already done", done_at: w.done_at }); continue; }
+        const p = await api("GET", `/product/202309/products/${w.product_id}`); const sku = (p?.skus || []).find(x => x.id === w.sku_id);
+        if (!sku) { out.push({ old: w.old, new: w.new, result: "SKU not found on product, skipped" }); continue; }
+        const stock = (sku.inventory || []).reduce((a, i) => a + Number(i.quantity || 0), 0);
+        if (sku.seller_sku === w.new) { w.done = true; w.done_at = new Date().toISOString(); out.push({ old: w.old, new: w.new, result: "already changed" }); continue; }
+        if (sku.seller_sku !== w.old) { out.push({ old: w.old, new: w.new, result: `skipped: current SKU is ${sku.seller_sku}` }); continue; }
+        if (stock > 0) { out.push({ old: w.old, new: w.new, result: `waiting: old SKU still has stock ${stock}` }); continue; }
+        try { await api("POST", `/product/202309/products/${w.product_id}/partial_edit`, { body: { skus: [{ id: w.sku_id, seller_sku: w.new }] } }); }
+        catch (e) { out.push({ old: w.old, new: w.new, result: `FAILED: ${e.message}` }); continue; }
+        const p2 = await api("GET", `/product/202309/products/${w.product_id}`); const s2 = (p2?.skus || []).find(x => x.id === w.sku_id);
+        if (s2?.seller_sku === w.new) { w.done = true; w.done_at = new Date().toISOString(); out.push({ old: w.old, new: w.new, result: "CHANGED", stock: (s2.inventory || []).reduce((a, i) => a + Number(i.quantity || 0), 0), product_status: p2.status }); }
+        else out.push({ old: w.old, new: w.new, result: `sent but not showing yet (now ${s2?.seller_sku}); will recheck next run` });
+      }
+      await ENV.TOKENS.put("sku_swaps", JSON.stringify(swaps)); return { checked_at: new Date(Date.now() + 8 * 3600000).toISOString().slice(0, 16).replace("T", " ") + " MYT", swaps: out }; } },
   { name: "call_api_readonly", description: "Read-only call to any TikTok Shop Open API endpoint: GET, or POST to a .../search endpoint. Example: GET /analytics/202509/shop/performance.",
     inputSchema: { type: "object", properties: { method: { type: "string", enum: ["GET", "POST"] }, path: { type: "string" }, query: { type: "object" }, body: { type: "object" } }, required: ["method", "path"] },
     run: async ({ method, path, query = {}, body }) => {
