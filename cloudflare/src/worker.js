@@ -192,8 +192,19 @@ const TOOLS = [
             reason: qty > 3 ? `${qty} items` : `${big} big items`, items: Object.entries(names).map(([n, c]) => `${c} x ${n}`), buyer_paid: Number(o.payment?.total_amount || 0) });
         }
       }
-      return { checked_at: new Date(Date.now() + 8 * 3600000).toISOString().slice(0, 16).replace("T", " ") + " MYT", new_orders_to_split: flagged.length, orders: flagged };
+      const watch = (await ENV.TOKENS.get("watch_skus", "json")) || []; const sold = [];
+      if (watch.length) { const r = await searchOrders(start, end, 10);
+        for (const o of r.items) { if (o.status === "UNPAID" || o.status === "CANCELLED") continue;
+          for (const l of o.line_items || []) { const sku = (l.seller_sku || "").toUpperCase(); if (!watch.includes(sku) || l.display_status === "CANCELLED") continue;
+            const key = `watch:${o.id}:${sku}`; if (await ENV.TOKENS.get(key)) continue; await ENV.TOKENS.put(key, "1", { expirationTtl: 60 * 86400 });
+            sold.push({ seller_sku: sku, order_id: o.id, status: o.status, created: new Date(o.create_time * 1000 + 8 * 3600000).toISOString().slice(0, 16).replace("T", " ") + " MYT", product: (l.product_name || "").split("|")[0].trim() + (l.sku_name ? ` (${l.sku_name})` : "") }); } } }
+      return { checked_at: new Date(Date.now() + 8 * 3600000).toISOString().slice(0, 16).replace("T", " ") + " MYT", new_orders_to_split: flagged.length, orders: flagged, watched_skus: watch, new_watched_sku_sales: sold.length, watched_sku_sales: sold };
     } },
+  { name: "watch_skus", description: "Manage the JBL seller SKUs that check_split_orders alerts on when sold. action: list, add or remove.",
+    inputSchema: { type: "object", properties: { action: { type: "string", enum: ["list", "add", "remove"] }, skus: { type: "array", items: { type: "string" } } }, required: ["action"] },
+    run: async ({ action, skus = [] }) => { let w = (await ENV.TOKENS.get("watch_skus", "json")) || []; const up = skus.map(x => String(x).trim().toUpperCase()).filter(Boolean);
+      if (action === "add") w = [...new Set([...w, ...up])]; if (action === "remove") w = w.filter(x => !up.includes(x));
+      if (action !== "list") await ENV.TOKENS.put("watch_skus", JSON.stringify(w)); return { watched_skus: w }; } },
   { name: "call_api_readonly", description: "Read-only call to any TikTok Shop Open API endpoint: GET, or POST to a .../search endpoint. Example: GET /analytics/202509/shop/performance.",
     inputSchema: { type: "object", properties: { method: { type: "string", enum: ["GET", "POST"] }, path: { type: "string" }, query: { type: "object" }, body: { type: "object" } }, required: ["method", "path"] },
     run: async ({ method, path, query = {}, body }) => {
